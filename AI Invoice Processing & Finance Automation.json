@@ -1,0 +1,1107 @@
+{
+  "name": "AI Invoice Processing & Finance Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "invoice-upload",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "0c5db1ca-acf3-4177-ac49-e0df84c634be",
+      "name": "Webhook - Manual Upload",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -3360,
+        304
+      ],
+      "webhookId": "invoice-upload-webhook"
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "filters": {
+          "includeSpamTrash": false,
+          "q": "=subject:(invoice OR bill OR \"tax invoice\") has:attachment (filename:pdf OR filename:jpg OR filename:png) is:unread"
+        }
+      },
+      "id": "e30013ae-99aa-4137-81c0-d987ea22f590",
+      "name": "Gmail - Watch Invoice Emails",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [
+        -3360,
+        128
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "V6ByVBEuZsJCgQ2V",
+          "name": "Gmail OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://webhook.site/unique-id",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "options": {}
+      },
+      "id": "0e4c3b7d-5f1d-4bd5-bbc7-faab9ef67d37",
+      "name": "HTTP - Receive File (Webhook with File)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        -3360,
+        464
+      ],
+      "webhookId": "file-input-webhook"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Normalize input from all 3 sources: Gmail, Webhook with file, or direct webhook\nconst item = $input.item;\n\nlet fileName = '';\nlet binaryKey = '';\nlet source = '';\n\n// Check what binary data we have\nconst binaryKeys = Object.keys(item.binary || {});\n\nif (item.json.attachments && binaryKeys.length > 0) {\n  // Gmail source\n  source = 'gmail';\n  binaryKey = binaryKeys[0];\n  fileName = item.json.attachments?.[0]?.filename || 'invoice.pdf';\n} else if (binaryKeys.length > 0) {\n  // File upload or HTTP request with binary\n  source = 'file_upload';\n  binaryKey = binaryKeys[0];\n  fileName = item.binary[binaryKey]?.filename || item.json.fileName || 'invoice.pdf';\n} else {\n  // No binary data found\n  throw new Error('No file data found. Please upload a PDF, JPG, or PNG file.');\n}\n\nif (!item.binary || !item.binary[binaryKey]) {\n  throw new Error(`No binary file found for key: ${binaryKey}`);\n}\n\nreturn {\n  json: {\n    source,\n    fileName,\n    binaryKey,\n    receivedAt: new Date().toISOString()\n  },\n  binary: item.binary\n};"
+      },
+      "id": "b23c4fc5-1d87-49b3-9f97-b4c038f9917b",
+      "name": "Normalize Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -3120,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.ocr.space/parse/image",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "=K89894169588957"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "={{ $json.binaryKey }}"
+            },
+            {
+              "name": "language",
+              "value": "eng"
+            },
+            {
+              "name": "isOverlayRequired",
+              "value": "false"
+            },
+            {
+              "name": "detectOrientation",
+              "value": "true"
+            },
+            {
+              "name": "scale",
+              "value": "true"
+            },
+            {
+              "name": "OCREngine",
+              "value": "2"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "04d7ee1f-efae-40dd-97b5-c5018d8a93ec",
+      "name": "OCR.Space - Extract Text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        -2880,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Parse and clean OCR response\nconst ocrResponse = $input.item.json;\n\n// Check OCR success\nif (!ocrResponse.ParsedResults || ocrResponse.ParsedResults.length === 0) {\n  throw new Error('OCR_FAILED: No parsed results returned from OCR.Space');\n}\n\nconst parsedResult = ocrResponse.ParsedResults[0];\n\nif (parsedResult.FileParseExitCode !== 1) {\n  throw new Error(`OCR_FAILED: ${parsedResult.ErrorMessage || 'OCR parsing failed'}`);\n}\n\nlet rawText = parsedResult.ParsedText || '';\n\n// Clean the text: remove excessive whitespace, normalize line breaks\nrawText = rawText\n  .replace(/\\r\\n/g, '\\n')\n  .replace(/\\r/g, '\\n')\n  .replace(/\\n{3,}/g, '\\n\\n')\n  .replace(/[ \\t]{2,}/g, ' ')\n  .trim();\n\nif (rawText.length < 10) {\n  throw new Error('OCR_FAILED: Extracted text is too short to be a valid invoice');\n}\n\nreturn {\n  json: {\n    ...$input.item.json,\n    rawText,\n    ocrSuccess: true\n  }\n};"
+      },
+      "id": "b6b7eaaa-d319-47fb-9452-4cc1a1287e2e",
+      "name": "Parse & Clean OCR Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2640,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  \"model\": \"llama-3.3-70b-versatile\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You are an expert invoice data extraction AI. Extract ALL invoice fields from OCR text and return ONLY a valid JSON object with these fields: vendor_name, invoice_number, invoice_date, due_date, amount, currency, gst, gst_amount, payment_terms. No markdown, no backticks, no explanation.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Extract invoice data from this OCR text. Return ONLY valid JSON:\\n\\n\" + ($json.escapedOCRText || $json.rawText || \"\")\n    }\n  ],\n  \"temperature\": 0,\n  \"max_tokens\": 1024\n} }}",
+        "options": {}
+      },
+      "id": "8dfdff7b-a520-4ed9-bb25-5d19aa184dc6",
+      "name": "Groq AI - Extract Invoice Fields",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        -2400,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Parse Groq response and extract structured JSON\nconst groqResponse = $input.item.json;\n\nlet rawContent = '';\n\ntry {\n  rawContent = groqResponse.choices?.[0]?.message?.content || '';\n} catch (e) {\n  throw new Error('GROQ_FAILED: Could not read Groq response structure: ' + JSON.stringify(groqResponse).substring(0, 200));\n}\n\nif (!rawContent) {\n  throw new Error('GROQ_FAILED: Empty response from Groq API');\n}\n\n// Strip any accidental markdown backticks\nlet cleanContent = rawContent\n  .replace(/```json/gi, '')\n  .replace(/```/g, '')\n  .trim();\n\nlet invoiceData;\ntry {\n  invoiceData = JSON.parse(cleanContent);\n} catch (e) {\n  // Fallback: extract JSON object from response using regex\n  const jsonMatch = cleanContent.match(/\\{[\\s\\S]*\\}/);\n  if (jsonMatch) {\n    try {\n      invoiceData = JSON.parse(jsonMatch[0]);\n    } catch (e2) {\n      throw new Error(`GROQ_PARSE_FAILED: Could not parse JSON from Groq response. Response: ${cleanContent.substring(0, 300)}`);\n    }\n  } else {\n    throw new Error(`GROQ_PARSE_FAILED: No JSON object found in response: ${cleanContent.substring(0, 300)}`);\n  }\n}\n\n// Ensure all required fields exist with safe defaults\ninvoiceData = {\n  vendor_name: invoiceData.vendor_name || '',\n  invoice_number: invoiceData.invoice_number || '',\n  invoice_date: invoiceData.invoice_date || null,\n  due_date: invoiceData.due_date || null,\n  amount: typeof invoiceData.amount === 'string' ? parseFloat(invoiceData.amount.replace(/[^0-9.]/g, '')) || 0 : (invoiceData.amount || 0),\n  currency: invoiceData.currency || 'INR',\n  gst: invoiceData.gst || null,\n  gst_amount: invoiceData.gst_amount || null,\n  line_items: invoiceData.line_items || [],\n  payment_terms: invoiceData.payment_terms || null,\n  bank_details: invoiceData.bank_details || null\n};\n\n// Normalize gst_amount to number\nif (typeof invoiceData.gst_amount === 'string') {\n  invoiceData.gst_amount = parseFloat(invoiceData.gst_amount.replace(/[^0-9.]/g, '')) || null;\n}\n\n// Pull in the original data from before the Groq API call so we don't lose fileName and source\nconst originalData = $('Parse & Clean OCR Text').item.json;\n\nreturn {\n  json: {\n    ...originalData,\n    invoiceData,\n    groqSuccess: true\n  }\n};"
+      },
+      "id": "623dbfed-74a6-4ddc-82f1-1006c2bb53dd",
+      "name": "Parse Groq Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2160,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Validate extracted invoice data\nconst { invoiceData } = $input.item.json;\n\nconst errors = [];\nconst warnings = [];\n\n// Critical field checks\nif (!invoiceData.vendor_name || invoiceData.vendor_name.toString().trim() === '') {\n  errors.push('Missing vendor_name');\n}\n\nif (!invoiceData.invoice_number || invoiceData.invoice_number.toString().trim() === '') {\n  errors.push('Missing invoice_number');\n}\n\nif (invoiceData.amount === null || invoiceData.amount === undefined || isNaN(parseFloat(invoiceData.amount)) || parseFloat(invoiceData.amount) < 0) {\n  errors.push('Invalid or missing amount');\n}\n\n// Warning checks (non-blocking)\nif (!invoiceData.due_date) {\n  warnings.push('No due date found');\n}\n\nif (!invoiceData.invoice_date) {\n  warnings.push('No invoice date found');\n}\n\n// Date format validation\nconst dateRegex = /^\\d{4}-\\d{2}-\\d{2}$/;\nif (invoiceData.due_date && !dateRegex.test(invoiceData.due_date.toString())) {\n  warnings.push(`due_date format unexpected: ${invoiceData.due_date}`);\n}\n\nif (invoiceData.invoice_date && !dateRegex.test(invoiceData.invoice_date.toString())) {\n  warnings.push(`invoice_date format unexpected: ${invoiceData.invoice_date}`);\n}\n\n// High-value invoice flag (50000 rupees)\nconst isHighValue = parseFloat(invoiceData.amount) >= 50000;\n\nconst isValid = errors.length === 0;\n\nreturn {\n  json: {\n    ...$input.item.json,\n    validation: {\n      isValid,\n      errors,\n      warnings,\n      isHighValue\n    }\n  }\n};"
+      },
+      "id": "6733fd15-e941-47f8-a683-f44e12e48581",
+      "name": "Validate Invoice Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1920,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "validation-check",
+              "leftValue": "={{ $json.validation.isValid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1a650568-7a35-40d6-b7fb-4b5547fecbd5",
+      "name": "Is Valid Invoice?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -1680,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1HElkBBaxul9GObAZk5r3V4AhIkhAYuNYsI12mnGXEi8",
+          "mode": "list",
+          "cachedResultName": "AI INVOICE",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1HElkBBaxul9GObAZk5r3V4AhIkhAYuNYsI12mnGXEi8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Invoices",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1HElkBBaxul9GObAZk5r3V4AhIkhAYuNYsI12mnGXEi8/edit#gid=0"
+        },
+        "options": {}
+      },
+      "id": "cdb2adb4-d0ab-4488-afbc-42cedc85db19",
+      "name": "Google Sheets - Read Existing Records",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        -1440,
+        128
+      ],
+      "retryOnFail": true,
+      "alwaysOutputData": false,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "q8bT6MsKHWrsyU1a",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const currentInvoice = $input.first().json;\n\nconst existingRows = $items(\"Google Sheets - Read Existing Records\");\n\nconst isDuplicate = existingRows.some(row => {\n  return (\n    row.json[\"Invoice Number\"] === currentInvoice.invoice_number\n  );\n});\n\nreturn [\n  {\n    json: {\n      ...currentInvoice,\n      duplicate: {\n        isDuplicate\n      }\n    }\n  }\n];"
+      },
+      "id": "4b4f9e38-3c03-4efa-8f6f-63cb7d95df87",
+      "name": "Check for Duplicates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1200,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "dup-check",
+              "leftValue": "={{ $json.duplicate.isDuplicate }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3221f515-e802-496f-a870-c66eb991d944",
+      "name": "Is Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -960,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1HElkBBaxul9GObAZk5r3V4AhIkhAYuNYsI12mnGXEi8",
+          "mode": "list",
+          "cachedResultName": "AI INVOICE",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1HElkBBaxul9GObAZk5r3V4AhIkhAYuNYsI12mnGXEi8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Invoices",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1HElkBBaxul9GObAZk5r3V4AhIkhAYuNYsI12mnGXEi8/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Invoice ID": "={{ Date.now() }}",
+            "Vendor Name": "={{ $json.invoiceData.vendor_name }}",
+            "Invoice Number": "={{ $json.invoiceData.invoice_number }}",
+            "Invoice Date": "={{ $json.invoiceData.invoice_date }}",
+            "Due Date": "={{ $json.invoiceData.due_date }}",
+            "Amount": "={{ $json.invoiceData.amount }}",
+            "GST Number": "={{ $json.invoiceData.gst }}",
+            "Phone Number": "={{ $json.phone_number }}",
+            "Payment Status": "Pending",
+            "Priority": "={{ $json.validation.isHighValue ? \"High\" : \"Normal\" }}",
+            "Source": "OCR",
+            "OCR Status": "Success",
+            "Created At": "={{ $now }}",
+            "Processed At": "={{ $now }}",
+            "Duplicate Status": "={{ $json.duplicate.isDuplicate ? \"Duplicate\" : \"Unique\" }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Invoice ID",
+              "displayName": "Invoice ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Vendor Name",
+              "displayName": "Vendor Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Due Date",
+              "displayName": "Due Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "GST Number",
+              "displayName": "GST Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Phone Number",
+              "displayName": "Phone Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Payment Status",
+              "displayName": "Payment Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Priority",
+              "displayName": "Priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source",
+              "displayName": "Source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "OCR Status",
+              "displayName": "OCR Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Duplicate Status",
+              "displayName": "Duplicate Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Created At",
+              "displayName": "Created At",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Processed At",
+              "displayName": "Processed At",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "c3575e7f-1908-4417-90b1-716789487649",
+      "name": "Google Sheets - Save Invoice",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        -720,
+        48
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "q8bT6MsKHWrsyU1a",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "18ayrEzYO0cksBtsMiQijxIjSOuhvOFjb06pPOxz73os",
+          "mode": "list",
+          "cachedResultName": "AI INVOICE",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18ayrEzYO0cksBtsMiQijxIjSOuhvOFjb06pPOxz73os/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Invoices",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/18ayrEzYO0cksBtsMiQijxIjSOuhvOFjb06pPOxz73os/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Vendor Name": "={{ $json.invoiceData.vendor_name || 'N/A' }}",
+            "Invoice Number": "={{ $json.invoiceData.invoice_number || 'N/A' }}",
+            "Invoice Date": "={{ $json.invoiceData.invoice_date || 'N/A' }}",
+            "Amount": "={{ $json.invoiceData.amount || 0 }}",
+            "Currency": "={{ $json.invoiceData.currency || 'INR' }}",
+            "GST": "={{ $json.invoiceData.gst || 'N/A' }}",
+            "GST Amount": "={{ $json.invoiceData.gst_amount || 'N/A' }}",
+            "Due Date": "={{ $json.invoiceData.due_date || 'N/A' }}",
+            "Payment Terms": "={{ $json.invoiceData.payment_terms || 'N/A' }}",
+            "Status": "DUPLICATE",
+            "Duplicate Flag": "YES",
+            "Duplicate Reason": "={{ $json.duplicate.duplicateReason }}",
+            "High Value": "={{ $json.validation.isHighValue ? 'YES' : 'No' }}",
+            "Source": "={{ $json.source }}",
+            "File Name": "={{ $json.fileName }}",
+            "Timestamp": "={{ $now.toISO() }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Vendor Name",
+              "displayName": "Vendor Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice Number",
+              "displayName": "Invoice Number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Invoice Date",
+              "displayName": "Invoice Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Amount",
+              "displayName": "Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Currency",
+              "displayName": "Currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "GST",
+              "displayName": "GST",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "GST Amount",
+              "displayName": "GST Amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Due Date",
+              "displayName": "Due Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Payment Terms",
+              "displayName": "Payment Terms",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Duplicate Flag",
+              "displayName": "Duplicate Flag",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Duplicate Reason",
+              "displayName": "Duplicate Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "High Value",
+              "displayName": "High Value",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Source",
+              "displayName": "Source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "File Name",
+              "displayName": "File Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Warnings",
+              "displayName": "Warnings",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "2b782c8e-8390-4f65-9990-0a7bb3ea4cf2",
+      "name": "Google Sheets - Log Duplicate",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        -720,
+        256
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "q8bT6MsKHWrsyU1a",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "=adigavhane301@gmail.com",
+        "subject": "=✅ Invoice Processed: {{ $json.invoiceData.invoice_number }} - {{ $json.invoiceData.vendor_name }}",
+        "message": "=<html><body style=\"font-family: Arial, sans-serif; color: #333;\">\n<h2 style=\"color: #2e7d32;\">✅ Invoice Successfully Processed</h2>\n<table style=\"border-collapse: collapse; width: 100%; max-width: 600px;\">\n  <tr style=\"background: #f5f5f5;\"><td style=\"padding: 8px 12px; font-weight: bold; width: 40%;\">Vendor</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.vendor_name }}</td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Invoice No.</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.invoice_number }}</td></tr>\n  <tr style=\"background: #f5f5f5;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Amount</td><td style=\"padding: 8px 12px;\"><strong>{{ $json.invoiceData.currency || 'INR' }} {{ $json.invoiceData.amount }}</strong></td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">GST</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.gst || 'N/A' }}</td></tr>\n  <tr style=\"background: #f5f5f5;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Due Date</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.due_date || 'Not specified' }}</td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Source</td><td style=\"padding: 8px 12px;\">{{ $json.source }}</td></tr>\n  <tr style=\"background: #f5f5f5;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Processed</td><td style=\"padding: 8px 12px;\">{{ $now.toISO() }}</td></tr>\n</table>\n{{ $json.validation.isHighValue ? '<p style=\"color: #e65100; font-weight: bold; margin-top: 12px;\">⚠️ HIGH VALUE INVOICE — Requires approval</p>' : '' }}\n{{ $json.validation.warnings.length > 0 ? '<p style=\"color: #f57c00; margin-top: 12px;\">⚠️ Warnings: ' + $json.validation.warnings.join('; ') + '</p>' : '' }}\n<p style=\"color: #888; font-size: 12px; margin-top: 20px;\">This is an automated notification from Invoice Processing System.</p>\n</body></html>",
+        "options": {}
+      },
+      "id": "3b076aaf-9b4c-43b7-a575-5eda0c952562",
+      "name": "Gmail - Success Notification",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        48
+      ],
+      "webhookId": "8ada9487-4f22-4521-a78e-6373be6ab84f",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "V6ByVBEuZsJCgQ2V",
+          "name": "Gmail OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $vars.FINANCE_EMAIL }}",
+        "subject": "=⚠️ DUPLICATE Invoice Detected: {{ $json.invoiceData.invoice_number }}",
+        "message": "=<html><body style=\"font-family: Arial, sans-serif; color: #333;\">\n<h2 style=\"color: #c62828;\">⚠️ Duplicate Invoice Detected</h2>\n<p style=\"color: #b71c1c; font-weight: bold;\">Reason: {{ $json.duplicate.duplicateReason }}</p>\n<table style=\"border-collapse: collapse; width: 100%; max-width: 600px;\">\n  <tr style=\"background: #ffebee;\"><td style=\"padding: 8px 12px; font-weight: bold; width: 40%;\">Vendor</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.vendor_name }}</td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Invoice No.</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.invoice_number }}</td></tr>\n  <tr style=\"background: #ffebee;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Amount</td><td style=\"padding: 8px 12px;\"><strong>{{ $json.invoiceData.currency || 'INR' }} {{ $json.invoiceData.amount }}</strong></td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Source</td><td style=\"padding: 8px 12px;\">{{ $json.source }}</td></tr>\n  <tr style=\"background: #ffebee;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Detected</td><td style=\"padding: 8px 12px;\">{{ $now.toISO() }}</td></tr>\n</table>\n<p>The invoice has been logged in the Duplicates section. Please review manually before approving payment.</p>\n<p style=\"color: #888; font-size: 12px; margin-top: 20px;\">Automated Invoice Processing System</p>\n</body></html>",
+        "options": {}
+      },
+      "id": "6d706bee-58e5-4ba3-aa94-3dd2d5cacc59",
+      "name": "Gmail - Duplicate Warning",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        256
+      ],
+      "webhookId": "e5f0a397-907f-4266-872a-a2e64f2c5977",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "V6ByVBEuZsJCgQ2V",
+          "name": "Gmail OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "high-value-check",
+              "leftValue": "={{ $json.validation.isHighValue }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          }
+        },
+        "options": {}
+      },
+      "id": "806b1294-ad80-400a-b70e-3dd198d2fbf4",
+      "name": "Is High Value?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        48
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $vars.APPROVER_EMAIL }}",
+        "subject": "=🚨 HIGH VALUE Invoice Requires Approval: {{ $json.invoiceData.invoice_number }}",
+        "message": "=<html><body style=\"font-family: Arial, sans-serif; color: #333;\">\n<h2 style=\"color: #e65100;\">🚨 High Value Invoice — Approval Required</h2>\n<p>An invoice exceeding ₹50,000 has been received and requires your approval before payment.</p>\n<table style=\"border-collapse: collapse; width: 100%; max-width: 600px;\">\n  <tr style=\"background: #fff3e0;\"><td style=\"padding: 8px 12px; font-weight: bold; width: 40%;\">Vendor</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.vendor_name }}</td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Invoice No.</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.invoice_number }}</td></tr>\n  <tr style=\"background: #fff3e0;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Amount</td><td style=\"padding: 8px 12px; color: #bf360c; font-size: 18px; font-weight: bold;\">{{ $json.invoiceData.currency || 'INR' }} {{ $json.invoiceData.amount }}</td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Due Date</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.due_date || 'Not specified' }}</td></tr>\n  <tr style=\"background: #fff3e0;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Payment Terms</td><td style=\"padding: 8px 12px;\">{{ $json.invoiceData.payment_terms || 'N/A' }}</td></tr>\n</table>\n<p style=\"margin-top: 20px;\">Please review in Google Sheets and update the Status column to <strong>Approved</strong> or <strong>Rejected</strong>.</p>\n<p style=\"color: #888; font-size: 12px; margin-top: 20px;\">Automated Invoice Processing System</p>\n</body></html>",
+        "options": {}
+      },
+      "id": "ea325573-bd9a-462d-a5dd-c861d6286e17",
+      "name": "Gmail - High Value Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "76e60d40-6a93-4c1b-9d3a-b76d775af454",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "V6ByVBEuZsJCgQ2V",
+          "name": "Gmail OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $vars.FINANCE_EMAIL }}",
+        "subject": "=❌ Validation Failed: Invoice could not be processed",
+        "message": "=<html><body style=\"font-family: Arial, sans-serif;\">\n<h2 style=\"color: #c62828;\">❌ Invoice Validation Failed</h2>\n<p>The following invoice could not be saved due to validation errors:</p>\n<table style=\"border-collapse: collapse; width: 100%; max-width: 600px;\">\n  <tr style=\"background: #ffebee;\"><td style=\"padding: 8px 12px; font-weight: bold; width: 40%;\">File</td><td style=\"padding: 8px 12px;\">{{ $json.fileName }}</td></tr>\n  <tr><td style=\"padding: 8px 12px; font-weight: bold;\">Errors</td><td style=\"padding: 8px 12px; color: #c62828;\">{{ $json.validation.errors.join('; ') }}</td></tr>\n  <tr style=\"background: #ffebee;\"><td style=\"padding: 8px 12px; font-weight: bold;\">Warnings</td><td style=\"padding: 8px 12px; color: #f57c00;\">{{ $json.validation.warnings.join('; ') || 'None' }}</td></tr>\n</table>\n<p style=\"margin-top: 12px;\">Please review the original invoice and process manually.</p>\n<p style=\"color: #888; font-size: 12px; margin-top: 20px;\">Automated Invoice Processing System</p>\n</body></html>",
+        "options": {}
+      },
+      "id": "4bd69fb4-e74e-472f-8732-ed84380adb24",
+      "name": "Gmail - Validation Failure",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [
+        -1440,
+        336
+      ],
+      "webhookId": "dc51b45e-7eec-4c0b-80ef-8d79af1f8f8d",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "V6ByVBEuZsJCgQ2V",
+          "name": "Gmail OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"status\": \"success\", \"message\": \"Invoice submitted for processing\", \"timestamp\": \"{{ $now.toISO() }}\" }",
+        "options": {}
+      },
+      "id": "21f22778-3299-430f-85f6-5605b95e2b85",
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -3120,
+        416
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gmail - Watch Invoice Emails": {
+      "main": [
+        [
+          {
+            "node": "Normalize Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Manual Upload": {
+      "main": [
+        [
+          {
+            "node": "Normalize Input",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Webhook Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP - Receive File (Webhook with File)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Input": {
+      "main": [
+        [
+          {
+            "node": "OCR.Space - Extract Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OCR.Space - Extract Text": {
+      "main": [
+        [
+          {
+            "node": "Parse & Clean OCR Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Clean OCR Text": {
+      "main": [
+        [
+          {
+            "node": "Groq AI - Extract Invoice Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq AI - Extract Invoice Fields": {
+      "main": [
+        [
+          {
+            "node": "Parse Groq Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Groq Response": {
+      "main": [
+        [
+          {
+            "node": "Validate Invoice Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Invoice Data": {
+      "main": [
+        [
+          {
+            "node": "Is Valid Invoice?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Valid Invoice?": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Read Existing Records",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail - Validation Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Read Existing Records": {
+      "main": [
+        [
+          {
+            "node": "Check for Duplicates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check for Duplicates": {
+      "main": [
+        [
+          {
+            "node": "Is Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Save Invoice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Google Sheets - Log Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Save Invoice": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Success Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Log Duplicate": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Duplicate Warning",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Success Notification": {
+      "main": [
+        [
+          {
+            "node": "Is High Value?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is High Value?": {
+      "main": [
+        [
+          {
+            "node": "Gmail - High Value Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "e290a2a0-abb1-48c3-8eb9-c285c5d61db3",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "f4130cb680ce954ffe851021123b012b67a00c4e95471f4ecdd5ba91bcddced2"
+  },
+  "id": "w1L3fdZO1Sq8dGaA",
+  "tags": []
+}
